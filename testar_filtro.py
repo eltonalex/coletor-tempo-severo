@@ -50,6 +50,7 @@ for txt in NEGATIVOS:
 class A:  # argumentos minimos
     saida = tempfile.mkdtemp(); termos = str(Path(__file__).with_name("termos.json"))
     sem_cursor = True; todos_idiomas = False; pseudonimizar = True; verbose = False
+    database_url = None; jsonl = True
 col = Coletor(A)
 ev = {"did": "did:plc:exemplo123", "time_us": 1765300000000000, "kind": "commit",
       "commit": {"rev": "x", "operation": "create", "collection": "app.bsky.feed.post", "rkey": "3abc",

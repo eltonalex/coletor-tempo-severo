@@ -1,1 +1,2 @@
 websockets>=13
+psycopg[binary]>=3.1

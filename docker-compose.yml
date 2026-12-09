@@ -4,8 +4,15 @@ services:
     image: coletor-bluesky:latest
     container_name: coletor-bluesky
     restart: unless-stopped
-    # opcoes do coletor (veja README); remova --pseudonimizar para gravar o DID do autor
-    command: ["--pseudonimizar", "--intervalo", "60"]
+    # DATABASE_URL e demais opcoes vem do arquivo .env (copie de .env.example)
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PSEUDONIMIZAR: ${PSEUDONIMIZAR:-1}
+      PORT: ${PORT:-8080}
+    ports:
+      - "8080:8080"   # http://localhost:8080/saude
     volumes:
       - ./dados:/app/dados
       # descomente para editar as palavras-chave sem reconstruir a imagem

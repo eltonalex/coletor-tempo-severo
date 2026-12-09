@@ -4,7 +4,7 @@ Coletor de relatos de tempo severo no Bluesky (via Jetstream).
 
 Conecta ao Jetstream (fluxo publico e gratuito de todos os posts do Bluesky),
 filtra posts em portugues que citam fenomenos de tempo severo e grava em
-arquivos JSONL diarios (um post por linha).
+um Postgres (se DATABASE_URL estiver definida) e/ou em arquivos JSONL diarios.
 
 Uso:
     pip install -r requirements.txt
@@ -12,8 +12,8 @@ Uso:
     python coletor.py --duracao 600         # roda por 10 minutos
     python coletor.py --saida dados --todos-idiomas
 
-Retoma de onde parou: o cursor (timestamp do ultimo evento) fica em
-<saida>/estado.json. O Jetstream guarda cerca de 24 h de historico, entao
+Retoma de onde parou: o cursor (timestamp do ultimo evento) fica na tabela
+coletor_estado e/ou em <saida>/estado.json. O Jetstream guarda cerca de 24 h de historico, entao
 uma parada curta nao perde posts.
 """
 import argparse
@@ -21,6 +21,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import signal
 import sys
@@ -123,43 +124,48 @@ def montar_registro(evento: dict, achados: dict, pseudonimizar: bool) -> dict:
 class Coletor:
     def __init__(self, args):
         self.args = args
-        self.saida = Path(args.saida)
-        self.saida.mkdir(parents=True, exist_ok=True)
-        teste = self.saida / ".teste_escrita"
-        try:
-            teste.write_text("ok")
-            teste.unlink()
-        except OSError as e:
-            sys.exit(f"Sem permissao para gravar em {self.saida.resolve()}: {e}. "
-                     "No Docker em Linux, rode: sudo chown -R 1000:1000 dados")
-        self.arq_estado = self.saida / "estado.json"
         self.filtro = Filtro(args.termos)
-        self.cursor = self._ler_cursor()
+        self.destinos = []
+        if args.database_url:
+            from armazenamento import ArmazenamentoPostgres
+            self.destinos.append(ArmazenamentoPostgres(args.database_url))
+        if args.jsonl:
+            from armazenamento import ArmazenamentoJsonl
+            self.destinos.append(ArmazenamentoJsonl(args.saida))
+        if not self.destinos:
+            sys.exit("Nenhum destino: defina DATABASE_URL ou deixe os arquivos JSONL ligados.")
+        self.cursor = None if args.sem_cursor else self._ler_cursor()
         self.parar = asyncio.Event()
         self.n_eventos = self.n_pt = self.n_relatos = 0
         self.por_fenomeno = {}
-        self._ultimo_salvo = time.monotonic()
+        self.ultimo_evento = None  # time.monotonic() do ultimo evento recebido
+        self.inicio = time.monotonic()
 
     def _ler_cursor(self):
-        if self.args.sem_cursor or not self.arq_estado.exists():
-            return None
-        try:
-            return json.loads(self.arq_estado.read_text())["cursor"]
-        except Exception:
-            return None
-
-    def _salvar_cursor(self):
-        if self.cursor:
-            self.arq_estado.write_text(json.dumps({"cursor": self.cursor}))
+        # usa o cursor mais recente entre os destinos (banco e arquivo)
+        cursores = []
+        for d in self.destinos:
+            try:
+                c = d.ler_cursor()
+                if c:
+                    cursores.append(c)
+            except Exception as e:
+                log.warning("nao consegui ler o cursor (%s)", e)
+        return max(cursores) if cursores else None
 
     def _gravar(self, registro: dict):
-        dia = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        with open(self.saida / f"relatos_{dia}.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(registro, ensure_ascii=False) + "\n")
+        for d in self.destinos:
+            d.gravar(registro)
+
+    async def _descarregar(self):
+        cursor = self.cursor
+        for d in self.destinos:
+            await asyncio.to_thread(d.descarregar, cursor)
 
     def processar(self, bruto: str):
         ev = json.loads(bruto)
         self.n_eventos += 1
+        self.ultimo_evento = time.monotonic()
         if ev.get("time_us"):
             self.cursor = ev["time_us"]
         commit = ev.get("commit") or {}
@@ -186,16 +192,56 @@ class Coletor:
         if self.args.verbose:
             log.info("[%s] %s", ",".join(reg["fenomenos"]), reg["texto"][:140].replace("\n", " "))
 
-    async def _relatorio(self):
+    def estado(self) -> dict:
+        atraso = None if self.ultimo_evento is None else round(time.monotonic() - self.ultimo_evento, 1)
+        return {
+            "status": "ok" if atraso is not None and atraso < 120 else "sem_eventos",
+            "segundos_desde_ultimo_evento": atraso,
+            "ligado_ha_segundos": round(time.monotonic() - self.inicio),
+            "eventos": self.n_eventos,
+            "posts_pt": self.n_pt,
+            "relatos": self.n_relatos,
+            "por_fenomeno": self.por_fenomeno,
+        }
+
+    async def _ciclo_gravacao(self):
+        """Descarrega no banco a cada --lote-segundos e loga um resumo a cada --intervalo."""
+        prox_resumo = time.monotonic() + self.args.intervalo
         while not self.parar.is_set():
             try:
-                await asyncio.wait_for(self.parar.wait(), timeout=self.args.intervalo)
+                await asyncio.wait_for(self.parar.wait(), timeout=self.args.lote_segundos)
             except asyncio.TimeoutError:
                 pass
-            self._salvar_cursor()
-            log.info("eventos=%d  posts_pt=%d  relatos=%d  %s",
-                     self.n_eventos, self.n_pt, self.n_relatos,
-                     json.dumps(self.por_fenomeno, ensure_ascii=False))
+            await self._descarregar()
+            if time.monotonic() >= prox_resumo:
+                prox_resumo += self.args.intervalo
+                log.info("eventos=%d  posts_pt=%d  relatos=%d  %s",
+                         self.n_eventos, self.n_pt, self.n_relatos,
+                         json.dumps(self.por_fenomeno, ensure_ascii=False))
+
+    async def _servidor_saude(self):
+        """HTTP minimo: GET /saude (ou /) devolve JSON; 503 se nao chegam eventos ha 2 min."""
+        async def atender(reader, writer):
+            try:
+                await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
+                est = self.estado()
+                # nos primeiros 2 minutos o coletor ainda esta conectando: responde 200
+                ok = est["status"] == "ok" or est["ligado_ha_segundos"] < 120
+                corpo = json.dumps(est, ensure_ascii=False).encode()
+                writer.write(
+                    f"HTTP/1.1 {'200 OK' if ok else '503 Service Unavailable'}\r\n"
+                    f"Content-Type: application/json; charset=utf-8\r\n"
+                    f"Content-Length: {len(corpo)}\r\nConnection: close\r\n\r\n".encode() + corpo)
+                await writer.drain()
+            except Exception:
+                pass
+            finally:
+                writer.close()
+
+        srv = await asyncio.start_server(atender, "0.0.0.0", self.args.porta)
+        log.info("endpoint de saude em http://0.0.0.0:%d/saude", self.args.porta)
+        async with srv:
+            await self.parar.wait()
 
     async def _conectar(self, url_base: str):
         url = f"{url_base}?wantedCollections={COLECAO}"
@@ -214,7 +260,9 @@ class Coletor:
                     log.debug("evento ignorado: %s", e)
 
     async def rodar(self):
-        tarefa_rel = asyncio.create_task(self._relatorio())
+        tarefas = [asyncio.create_task(self._ciclo_gravacao())]
+        if self.args.porta:
+            tarefas.append(asyncio.create_task(self._servidor_saude()))
         i, espera = 0, 1
         while not self.parar.is_set():
             antes = self.n_eventos
@@ -233,24 +281,41 @@ class Coletor:
                 except asyncio.TimeoutError:
                     pass
                 espera = min(espera * 2, 60)
-        self._salvar_cursor()
-        await tarefa_rel
+        await asyncio.gather(*tarefas)
+        for d in self.destinos:
+            await asyncio.to_thread(d.fechar, self.cursor)
+
+
+def _env_bool(nome, padrao):
+    v = os.environ.get(nome)
+    return padrao if v is None else v.strip().lower() in ("1", "true", "sim", "yes", "on")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--saida", default="dados", help="pasta dos arquivos JSONL (padrao: dados)")
+    ap.add_argument("--database-url", default=os.environ.get("DATABASE_URL"),
+                    help="Postgres de destino (padrao: variavel DATABASE_URL)")
+    ap.add_argument("--sem-jsonl", dest="jsonl", action="store_false",
+                    default=_env_bool("SALVAR_JSONL", True),
+                    help="nao grava arquivos JSONL (ou SALVAR_JSONL=0)")
+    ap.add_argument("--saida", default=os.environ.get("PASTA_DADOS", "dados"),
+                    help="pasta dos arquivos JSONL (padrao: dados)")
     ap.add_argument("--termos", default=str(Path(__file__).with_name("termos.json")))
+    ap.add_argument("--porta", type=int, default=int(os.environ.get("PORT", "0") or 0),
+                    help="porta do endpoint HTTP de saude (padrao: variavel PORT; 0 = desligado)")
     ap.add_argument("--duracao", type=int, default=0, help="segundos para rodar (0 = sem limite)")
     ap.add_argument("--intervalo", type=int, default=60, help="segundos entre resumos no log")
+    ap.add_argument("--lote-segundos", type=float, default=5, help="segundos entre gravacoes no banco")
     ap.add_argument("--todos-idiomas", action="store_true", help="nao exige idioma pt no post")
-    ap.add_argument("--pseudonimizar", action="store_true", help="grava hash do autor em vez do DID")
-    ap.add_argument("--sem-cursor", action="store_true", help="ignora estado.json e comeca do agora")
+    ap.add_argument("--pseudonimizar", action="store_true", default=_env_bool("PSEUDONIMIZAR", False),
+                    help="grava hash do autor em vez do DID (ou PSEUDONIMIZAR=1)")
+    ap.add_argument("--sem-cursor", action="store_true", help="ignora o cursor salvo e comeca do agora")
     ap.add_argument("-v", "--verbose", action="store_true", help="mostra cada relato no log")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     col = Coletor(args)
+    log.info("destinos: %s", ", ".join(type(d).__name__.replace("Armazenamento", "") for d in col.destinos))
 
     async def principal():
         loop = asyncio.get_running_loop()
@@ -266,8 +331,9 @@ def main():
     try:
         asyncio.run(principal())
     except KeyboardInterrupt:
-        col._salvar_cursor()
-    log.info("fim: %d relatos gravados em %s", col.n_relatos, col.saida.resolve())
+        for d in col.destinos:
+            d.fechar(col.cursor)
+    log.info("fim: %d relatos encontrados", col.n_relatos)
 
 
 if __name__ == "__main__":
