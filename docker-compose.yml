@@ -1,0 +1,17 @@
+services:
+  coletor-bluesky:
+    build: .
+    image: coletor-bluesky:latest
+    container_name: coletor-bluesky
+    restart: unless-stopped
+    # opcoes do coletor (veja README); remova --pseudonimizar para gravar o DID do autor
+    command: ["--pseudonimizar", "--intervalo", "60"]
+    volumes:
+      - ./dados:/app/dados
+      # descomente para editar as palavras-chave sem reconstruir a imagem
+      # - ./termos.json:/app/termos.json:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,101 @@
+{
+  "_comentario": "Padroes em regex, sem acentos e em minusculas (o texto e normalizado antes da busca). Edite a vontade.",
+  "fenomenos": {
+    "chuva_forte": [
+      "temporal",
+      "tororo",
+      "chuvarada",
+      "aguaceiro",
+      "tempestade",
+      "chuva (muito )?forte",
+      "chuvao",
+      "pe d.?agua",
+      "caindo o mundo",
+      "chove(ndo)? (muito|demais|forte|canivete)",
+      "chovendo canivete"
+    ],
+    "granizo": [
+      "granizo",
+      "chuva de pedras?",
+      "pedras? de gelo",
+      "saraiva",
+      "chovendo pedra"
+    ],
+    "vendaval": [
+      "vendaval",
+      "ventania",
+      "rajadas? de vento",
+      "vento (muito )?forte",
+      "destelh\\w*",
+      "arvores? ca(iu|iram|ida|idas)",
+      "postes? ca(iu|iram|ido)",
+      "queda de arvores?"
+    ],
+    "tornado": [
+      "tornados?",
+      "nuvem funil",
+      "tromba d.?agua",
+      "microexplosao",
+      "downburst"
+    ],
+    "enxurrada": [
+      "enxurradas?",
+      "correnteza na rua",
+      "arrast(ou|ando) (o |os |um )?carros?",
+      "carros? arrastados?"
+    ],
+    "alagamento_enchente": [
+      "alag\\w+",
+      "enchentes?",
+      "inunda\\w+",
+      "agua (na|ate a|ate o|no) (canela|cintura|joelho|peito)",
+      "agua entrou (em|na|dentro)"
+    ],
+    "cheia_rio": [
+      "rio(?: \\w+){0,3} (subiu|subindo|sobe|transbordou|transbordando|encheu|enchendo)",
+      "cheia do rio",
+      "nivel do rio",
+      "cota do rio",
+      "transbord\\w+"
+    ],
+    "deslizamento": [
+      "desliza\\w+",
+      "desmoron\\w+",
+      "queda de barreira",
+      "barreira (caiu|desceu)",
+      "caiu (uma )?barreira",
+      "morro (desceu|deslizou|caiu)",
+      "soterr\\w+",
+      "encosta (cedeu|caiu|desabou)"
+    ],
+    "raios": [
+      "ca(iu|indo) (um |uns )?raios?",
+      "raios? ca(iu|indo|iram)",
+      "raios e trov\\w+",
+      "relampag\\w+",
+      "relampej\\w+",
+      "trovoadas?",
+      "trov(ao|oes)",
+      "descargas? (eletricas?|atmosfericas?)",
+      "atingid[oa]s? por (um )?raio"
+    ],
+    "neblina_nevoeiro": [
+      "neblina",
+      "nevoeiro",
+      "cerracao",
+      "visibilidade (zero|baixa|reduzida|nula)"
+    ]
+  },
+  "exclusoes": [
+    "(foi|ser|sera|seria|sido|tinha|tem|ter|havia|e|ja|sendo|serao|foram|sao) tornad[oa]s?",
+    "tornad[oa]s? (publico|publica|publicos|oficial|oficiais|realidade|possivel|obrigatori\\w+)",
+    "chuva de (gols?|likes?|beijos?|elogios?|criticas?|memes?|balas?|pontos?|dinheiro|amor|bencaos?|confetes?)",
+    "temporal (da|do|de) (lua|tempo|dimensao)",
+    "(marco|serie|series|janela|limite|prazo|recorte|escala|dimensao|ordem|lobo|analise|sequencia|evolucao|variacao|logica|poder|espaco|espaco-) temporal",
+    "transbord\\w+ de (amor|alegria|felicidade|emocao|orgulho|gratidao|raiva)",
+    "enchente de (pedidos|mensagens|amor|emocao)",
+    "alag\\w+ (de|em) lagrimas",
+    "tempestade (de|em) (ideias|copo)",
+    "raio[ -]?x"
+  ]
+}

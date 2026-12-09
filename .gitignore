@@ -1,0 +1,17 @@
+# dados coletados (podem conter dados pessoais; nao versionar)
+dados/
+*.jsonl
+estado.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# sistema/editores
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

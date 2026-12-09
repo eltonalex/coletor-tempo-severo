@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  testes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt
+      - name: Testes do filtro
+        run: python testar_filtro.py
+      - name: Verifica sintaxe
+        run: python -m py_compile coletor.py
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: testes
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build da imagem
+        run: docker build -t coletor-bluesky:ci .
+      - name: Testes dentro do contêiner
+        run: docker run --rm --entrypoint python coletor-bluesky:ci testar_filtro.py
