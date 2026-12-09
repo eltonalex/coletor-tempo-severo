@@ -1,0 +1,17 @@
+# Blueprint do Render: Dashboard > New > Blueprint > escolha este repositorio.
+# O plano gratis "dorme" apos 15 min sem acessos HTTP; nesse periodo a coleta para
+# e, ao acordar, retoma do cursor salvo no banco (o Jetstream guarda ~24 h).
+services:
+  - type: web
+    name: coletor-tempo-severo
+    runtime: docker
+    plan: free
+    region: virginia     # perto dos servidores do Jetstream (us-east)
+    healthCheckPath: /saude
+    envVars:
+      - key: DATABASE_URL
+        sync: false          # o Render pede o valor ao criar o servico
+      - key: SALVAR_JSONL
+        value: "0"           # o disco do plano gratis e apagado a cada reinicio
+      - key: PSEUDONIMIZAR
+        value: "1"

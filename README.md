@@ -1,72 +1,108 @@
 # Coletor de relatos de tempo severo no Bluesky
 
-Escuta o **Jetstream** (fluxo público e gratuito com todos os posts do Bluesky), guarda só os posts em português que citam chuva forte, granizo, vendaval, tornado, enxurrada, enchente/alagamento, cheia de rio, deslizamento, raios ou neblina/nevoeiro, e grava um arquivo JSONL por dia.
+Escuta o **Jetstream** (fluxo público e gratuito com todos os posts do Bluesky) e guarda só os posts em português que citam chuva forte, granizo, vendaval, tornado, enxurrada, enchente/alagamento, cheia de rio, deslizamento, raios ou neblina/nevoeiro.
 
-Não precisa de conta, chave de API nem pagamento.
+Os relatos podem ser gravados em **Postgres** (Supabase, Postgres do INPE ou qualquer Postgres 15+), em **arquivos JSONL** diários, ou nos dois.
+
+O Bluesky não exige conta, chave de API nem pagamento.
 
 ## Estrutura
 
 | Arquivo | Função |
 | --- | --- |
-| `coletor.py` | Conecta ao Jetstream, filtra e grava os relatos |
+| `coletor.py` | Conecta ao Jetstream, filtra e envia os relatos aos destinos |
+| `armazenamento.py` | Destinos: Postgres (em lote, sem duplicar) e JSONL |
+| `sql/schema.sql` | Tabelas `relatos` e `coletor_estado` e a view `relatos_por_dia` |
 | `termos.json` | Palavras-chave por fenômeno e exclusões de usos figurados |
-| `testar_filtro.py` | Testes do filtro com frases de exemplo |
+| `testar_filtro.py`, `testar_postgres.py` | Testes do filtro e da gravação no banco |
 | `Dockerfile`, `docker-compose.yml` | Execução em contêiner |
-| `.github/workflows/ci.yml` | Roda os testes e o build Docker a cada push no GitHub |
+| `render.yaml` | Implantação no Render (protótipo) |
+| `.env.example` | Modelo das variáveis de configuração |
+| `.github/workflows/ci.yml` | Testes (com Postgres) e build Docker a cada push |
 
-A pasta `dados/` fica fora do Git (`.gitignore`), porque contém posts coletados.
+`dados/` e `.env` ficam fora do Git, porque contêm posts coletados e senhas.
 
-## Como rodar
+## Configuração
 
-Requer Python 3.9 ou mais novo.
+O coletor é configurado por variáveis de ambiente (ou pelas opções equivalentes na linha de comando):
 
-```bash
-cd coletor-bluesky
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
+| Variável | Opção | Padrão | O que faz |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | `--database-url` | vazio | Postgres de destino. Vazio = não usa banco |
+| `SALVAR_JSONL` | `--sem-jsonl` | `1` | `0` desliga os arquivos JSONL |
+| `PSEUDONIMIZAR` | `--pseudonimizar` | `0` | `1` grava um hash no lugar do identificador do autor (LGPD) |
+| `PORT` | `--porta` | `0` | Porta do endpoint HTTP `/saude`. `0` = desligado |
+| `PASTA_DADOS` | `--saida` | `dados` | Pasta dos arquivos JSONL |
 
-python testar_filtro.py          # confere o filtro (deve terminar com "0 falha(s)")
-python coletor.py -v --duracao 600   # teste de 10 minutos, mostrando cada relato
-python coletor.py                # coleta contínua até Ctrl+C
+Outras opções: `--duracao N` (para após N segundos), `--todos-idiomas`, `--sem-cursor` (começa do momento atual), `-v` (mostra cada relato).
+
+## Criar o banco no Supabase
+
+1. No painel do Supabase, abra **SQL Editor**, cole o conteúdo de [`sql/schema.sql`](sql/schema.sql) e clique em **Run**. O script pode ser rodado de novo sem problema.
+2. Em **Connect** (ou Project Settings > Database), copie a connection string do **Session pooler**, que usa a porta 5432 e funciona em redes só IPv4. Troque `[YOUR-PASSWORD]` pela senha do banco.
+3. Copie `.env.example` para `.env` e cole a string em `DATABASE_URL`.
+
+O script liga o RLS (Row Level Security) nas tabelas sem criar políticas. Com isso, a API pública do Supabase (chave `anon`) não lê nem grava os relatos. O coletor conecta direto no Postgres e não é afetado.
+
+Para levar ao INPE, basta rodar o mesmo `sql/schema.sql` no Postgres de lá e trocar a `DATABASE_URL`. Nada no código depende do Supabase.
+
+### Consultas úteis
+
+```sql
+-- últimos relatos
+select criado_em, fenomenos, texto, url from relatos order by criado_em desc limit 50;
+
+-- totais por dia e fenômeno (horário de Brasília)
+select * from relatos_por_dia order by dia desc, total desc;
+
+-- só granizo nas últimas 24 h
+select * from relatos where 'granizo' = any(fenomenos) and criado_em > now() - interval '24 hours';
 ```
 
-Opções úteis:
-
-| Opção | O que faz |
-| --- | --- |
-| `--saida PASTA` | Pasta dos arquivos (padrão `dados`) |
-| `--duracao N` | Para depois de N segundos |
-| `--pseudonimizar` | Grava um hash no lugar do identificador do autor (LGPD) |
-| `--todos-idiomas` | Não exige que o post esteja marcado como português |
-| `--sem-cursor` | Ignora onde parou e começa do momento atual |
-| `-v` | Mostra cada relato no terminal |
-
-A cada 60 s o log mostra quantos eventos chegaram, quantos posts em português e quantos relatos por fenômeno.
-
-## Rodar com Docker (recomendado para coleta contínua)
+## Rodar com Docker (recomendado)
 
 Requer Docker com o Compose (Docker Desktop no Windows/Mac, ou Docker Engine no Linux).
 
 ```bash
-cd coletor-bluesky
+cp .env.example .env              # e preencha DATABASE_URL
 mkdir -p dados
-docker compose up -d --build     # constrói a imagem e inicia em segundo plano
-docker compose logs -f           # acompanha o resumo a cada 60 s (Ctrl+C sai só do log)
-docker compose down              # para o coletor
+docker compose up -d --build      # constrói a imagem e inicia em segundo plano
+docker compose logs -f            # resumo a cada 60 s (Ctrl+C sai só do log)
+curl http://localhost:8080/saude  # estado do coletor em JSON
+docker compose down               # para o coletor
 ```
 
-- Os relatos ficam em `./dados/` no seu computador, mesmo depois de parar ou recriar o contêiner.
-- O contêiner reinicia sozinho se cair ou se o computador reiniciar (`restart: unless-stopped`).
-- Por padrão grava o autor pseudonimizado (`--pseudonimizar`). Para mudar as opções, edite `command:` no `docker-compose.yml`.
+- O contêiner reinicia sozinho se cair ou se o computador reiniciar.
+- Sem `DATABASE_URL`, grava só em `./dados/`.
 - Para editar `termos.json` sem reconstruir a imagem, descomente a linha do volume `termos.json` no `docker-compose.yml` e rode `docker compose restart`.
-- `docker compose ps` mostra `healthy` quando o coletor está recebendo eventos.
 - **Linux:** o contêiner roda com o usuário 1000. Se aparecer "Sem permissao para gravar", rode `sudo chown -R 1000:1000 dados`.
-- Testar o filtro dentro do contêiner: `docker compose run --rm --entrypoint python coletor-bluesky testar_filtro.py`
+
+## Rodar no Render (protótipo)
+
+1. No Render, clique em **New > Blueprint** e escolha este repositório. O `render.yaml` cria um Web Service Docker no plano gratuito.
+2. Quando o Render pedir, cole a `DATABASE_URL` do Supabase.
+3. O endpoint `https://<seu-servico>.onrender.com/saude` mostra o estado da coleta.
+
+O plano gratuito **dorme após 15 minutos sem acessos HTTP**. Enquanto dorme, a coleta para. Quando alguém abre `/saude`, o serviço acorda e retoma do cursor salvo no banco. O Jetstream guarda cerca de 24 h, então pausas menores que isso não perdem posts.
+
+## Rodar sem Docker
+
+Requer Python 3.9 ou mais novo.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate         # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+
+python testar_filtro.py           # deve terminar com "0 falha(s)"
+python coletor.py -v --duracao 600
+```
+
+O script não lê o arquivo `.env` sozinho. Exporte as variáveis antes (`export DATABASE_URL=...`) ou passe `--database-url`.
 
 ## O que é gravado
 
-`dados/relatos_AAAA-MM-DD.jsonl`, um post por linha:
+Cada relato tem estes campos (tabela `relatos` ou uma linha de `dados/relatos_AAAA-MM-DD.jsonl`):
 
 ```json
 {"criado_em": "2026-12-09T17:00:00Z", "autor": "did:plc:...", "url": "https://bsky.app/profile/.../post/...",
@@ -75,21 +111,25 @@ docker compose down              # para o coletor
  "n_imagens": 1, "alt_imagens": ["pedras de gelo no quintal"], "tem_video": false, "eh_resposta": false}
 ```
 
-`dados/estado.json` guarda o ponto onde a coleta parou. Ao reiniciar, o coletor continua dali (o Jetstream mantém cerca de 24 h de histórico).
+O ponto onde a coleta parou fica na tabela `coletor_estado` e em `dados/estado.json`. Ao reiniciar, o coletor usa o mais recente dos dois. No banco, os relatos são gravados em lotes a cada 5 s. Se o banco cair, os relatos ficam em memória e são gravados quando ele voltar.
+
+## Testes
+
+```bash
+python testar_filtro.py
+# use um banco de TESTE: o script apaga e recria as tabelas
+DATABASE_URL=postgresql://postgres:senha@localhost:5432/postgres python testar_postgres.py
+```
 
 ## Ajustar as palavras-chave
 
-Edite `termos.json`. Os padrões são expressões regulares, **sem acento e em minúsculas** (o texto do post é normalizado antes). `exclusoes` remove usos figurados ("foi tornado público", "chuva de gols", "marco temporal"). Depois de editar, rode `python testar_filtro.py`.
+Edite `termos.json`. Os padrões são expressões regulares, **sem acento e em minúsculas**, porque o texto do post é normalizado antes. A lista `exclusoes` remove usos figurados, como "foi tornado público", "chuva de gols" e "marco temporal". Depois de editar, rode `python testar_filtro.py`.
 
 ## Limitações conhecidas
 
-- O filtro por palavras ainda deixa passar ruído (ex.: notícias de outros países, piadas). A próxima etapa é classificar os relatos com um LLM.
+- O filtro por palavras ainda deixa passar ruído, como notícias de outros países e piadas. A próxima etapa é classificar os relatos com um LLM.
 - Posts sem a marcação de idioma `pt` são ignorados, a menos que use `--todos-idiomas`.
-- Não há geolocalização ainda: a localização precisa ser extraída do texto na próxima etapa.
-
-## Rodar continuamente
-
-Use o Docker (acima), ou em um servidor Linux sem Docker use `systemd`, `tmux` ou `nohup python coletor.py &`. O consumo de disco é baixo, porque só os relatos filtrados são gravados.
+- Ainda não há geolocalização. A localização precisa ser extraída do texto numa próxima etapa.
 
 ## Licença
 
