@@ -19,6 +19,7 @@ uma parada curta nao perde posts.
 import argparse
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -40,7 +41,8 @@ SERVIDORES = [
     "wss://jetstream2.us-west.bsky.network/subscribe",
 ]
 COLECAO = "app.bsky.feed.post"
-RECUO_US = 5_000_000  # ao reconectar, volta 5 s para nao perder eventos
+RECUO_US = 5_000_000
+ORIGENS = ("tempo_real", "historico")  # ao reconectar, volta 5 s para nao perder eventos
 
 log = logging.getLogger("coletor")
 
@@ -77,7 +79,20 @@ class Filtro:
 
 # ---------------------------------------------------------------- registro
 
-def montar_registro(evento: dict, achados: dict, pseudonimizar: bool) -> dict:
+def eh_portugues(rec: dict) -> bool:
+    return any(l.lower().startswith("pt") for l in rec.get("langs") or [])
+
+
+def texto_para_filtro(rec: dict) -> str:
+    """Texto do post mais o texto alternativo das imagens."""
+    texto = rec.get("text", "")
+    emb = rec.get("embed") or {}
+    for img in (emb.get("media") or emb).get("images") or []:
+        texto += " " + (img.get("alt") or "")
+    return texto
+
+
+def montar_registro(evento: dict, achados: dict, pseudonimizar: bool, origem: str = "tempo_real") -> dict:
     commit = evento["commit"]
     rec = commit["record"]
     did = evento["did"]
@@ -117,12 +132,14 @@ def montar_registro(evento: dict, achados: dict, pseudonimizar: bool) -> dict:
         "alt_imagens": alt_imagens,
         "tem_video": tem_video,
         "eh_resposta": "reply" in rec,
+        "origem": origem,
     }
 
 
 # ---------------------------------------------------------------- API HTTP: utilidades
 
-MOTIVOS = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed",
+MOTIVOS = {200: "OK", 202: "Accepted", 400: "Bad Request", 401: "Unauthorized",
+           404: "Not Found", 405: "Method Not Allowed", 409: "Conflict",
            500: "Internal Server Error", 503: "Service Unavailable"}
 
 
@@ -187,6 +204,8 @@ class Coletor:
         self.por_fenomeno = {}
         self.ultimo_evento = None  # time.monotonic() do ultimo evento recebido
         self.inicio = time.monotonic()
+        self.historico = None         # ColetaHistorica em andamento ou a ultima
+        self._tarefa_historico = None
 
     def _ler_cursor(self):
         # usa o cursor mais recente entre os destinos (banco e arquivo)
@@ -219,16 +238,10 @@ class Coletor:
         if ev.get("kind") != "commit" or commit.get("operation") != "create":
             return
         rec = commit.get("record") or {}
-        langs = rec.get("langs") or []
-        if not self.args.todos_idiomas and not any(l.lower().startswith("pt") for l in langs):
+        if not self.args.todos_idiomas and not eh_portugues(rec):
             return
         self.n_pt += 1
-        texto = rec.get("text", "")
-        # inclui o texto alternativo das imagens na busca
-        emb = rec.get("embed") or {}
-        for img in (emb.get("media") or emb).get("images") or []:
-            texto += " " + (img.get("alt") or "")
-        achados = self.filtro.classificar(texto)
+        achados = self.filtro.classificar(texto_para_filtro(rec))
         if not achados:
             return
         self.n_relatos += 1
@@ -268,25 +281,43 @@ class Coletor:
 
     # ------------------------------------------------------------ API HTTP
 
-    async def responder(self, metodo: str, alvo: str):
+    async def responder(self, metodo: str, alvo: str, cabecalhos: dict = None):
         """Devolve (codigo HTTP, objeto JSON) para uma requisicao."""
         partes = urlsplit(alvo)
         caminho = partes.path.rstrip("/") or "/"
         q = {k: v[-1] for k, v in parse_qs(partes.query).items()}
-        rotas = {"/": self._rota_saude, "/saude": self._rota_saude,
-                 "/relatos": self._rota_relatos, "/estatisticas": self._rota_estatisticas}
-        rota = rotas.get(caminho)
-        if rota is None:
+        leitura = {"GET": None, "HEAD": None}
+        rotas = {"/": (leitura, self._rota_saude), "/saude": (leitura, self._rota_saude),
+                 "/relatos": (leitura, self._rota_relatos),
+                 "/estatisticas": (leitura, self._rota_estatisticas),
+                 "/historico": ({"GET": None, "HEAD": None, "POST": "token", "DELETE": "token"},
+                                self._rota_historico)}
+        if caminho not in rotas:
             return 404, {"erro": "caminho nao encontrado", "rotas": sorted(set(rotas) - {"/"})}
-        if metodo not in ("GET", "HEAD"):
-            return 405, {"erro": "use GET"}
+        metodos, rota = rotas[caminho]
+        if metodo not in metodos:
+            return 405, {"erro": "metodo nao permitido", "metodos": sorted(metodos)}
+        if metodos[metodo] == "token":
+            negado = self._checar_token(cabecalhos or {})
+            if negado:
+                return negado
         try:
-            return await rota(q)
+            return await (rota(q, metodo) if caminho == "/historico" else rota(q))
         except ParametroInvalido as e:
             return 400, {"erro": str(e)}
         except Exception as e:
             log.warning("erro na API (%s %s): %s: %s", metodo, alvo, type(e).__name__, e)
             return 500, {"erro": "erro interno ao consultar o banco"}
+
+    def _checar_token(self, cabecalhos):
+        esperado = getattr(self.args, "token_historico", None)
+        if not esperado:
+            return 503, {"erro": "coleta historica pela API desligada: defina TOKEN_HISTORICO"}
+        auth = cabecalhos.get("authorization", "")
+        recebido = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not hmac.compare_digest(recebido.encode(), esperado.encode()):
+            return 401, {"erro": "token invalido; envie o cabecalho Authorization: Bearer <TOKEN_HISTORICO>"}
+        return None
 
     async def _rota_saude(self, q):
         est = self.estado()
@@ -300,10 +331,17 @@ class Coletor:
         fen = q.get("fenomeno")
         if fen and fen not in self.filtro.padroes:
             raise ParametroInvalido(f"fenomeno desconhecido; use um de: {', '.join(self.filtro.padroes)}")
+        origem = q.get("origem") or None
+        if origem and origem not in ORIGENS:
+            raise ParametroInvalido(f"origem deve ser uma de: {', '.join(ORIGENS)}")
+        data_por = q.get("data_por") or "coletado_em"
+        if data_por not in ("coletado_em", "criado_em"):
+            raise ParametroInvalido("data_por deve ser coletado_em ou criado_em")
         limite = _inteiro(q, "limite", 50, 1, 500)
         antes = _inteiro(q, "antes_de_id", None, 1, None)
         desde, ate = _data_param(q, "desde"), _data_param(q, "ate")
-        linhas = await asyncio.to_thread(self.consultas.relatos, fen, desde, ate, antes, limite)
+        linhas = await asyncio.to_thread(self.consultas.relatos, fen, desde, ate, antes, limite,
+                                         origem, data_por)
         resp = {"quantidade": len(linhas), "relatos": linhas}
         if len(linhas) == limite:
             resp["proxima_pagina_antes_de_id"] = linhas[-1]["id"]
@@ -315,22 +353,70 @@ class Coletor:
         dias = _inteiro(q, "dias", 7, 1, 365)
         return 200, await asyncio.to_thread(self.consultas.estatisticas, dias)
 
+    async def _rota_historico(self, q, metodo):
+        h = self.historico
+        rodando = h is not None and h.progresso["status"] in ("aguardando", "rodando")
+        if metodo in ("GET", "HEAD"):
+            if h is None:
+                return 200, {"status": "nenhuma", "dica": "inicie com POST /historico?desde=AAAA-MM-DD"}
+            return 200, h.progresso
+        if metodo == "DELETE":
+            if not rodando:
+                return 409, {"erro": "nenhuma coleta historica em andamento"}
+            h.parar.set()
+            return 202, {"status": "parando", "progresso": h.progresso}
+        # POST: inicia
+        if rodando:
+            return 409, {"erro": "ja existe uma coleta historica em andamento", "progresso": h.progresso}
+        from historico import ClienteBluesky, ColetaHistorica, criar_destinos, termos_de_busca
+        desde, ate = _data_param(q, "desde"), _data_param(q, "ate") or datetime.now(timezone.utc)
+        if desde is None:
+            raise ParametroInvalido("informe desde (ex.: ?desde=2026-11-01&ate=2026-11-08)")
+        if ate <= desde:
+            raise ParametroInvalido("ate deve ser depois de desde")
+        if (ate - desde).days > 366:
+            raise ParametroInvalido("periodo maximo de 366 dias por coleta")
+        janela = _inteiro(q, "janela_horas", 24, 1, 24 * 31)
+        busca = [t for t in q["busca"].split(",") if t.strip()] if q.get("busca") else termos_de_busca(self.args.termos)
+        a = self.args
+        if not getattr(a, "bsky_handle", None) or not getattr(a, "bsky_senha", None):
+            return 503, {"erro": "defina BSKY_HANDLE e BSKY_APP_PASSWORD no servico"}
+        destinos = await asyncio.to_thread(criar_destinos, a.database_url, a.jsonl, a.saida)
+        if not destinos:
+            return 503, {"erro": "sem destino: defina DATABASE_URL"}
+        cliente = ClienteBluesky(a.bsky_handle, a.bsky_senha, getattr(a, "bsky_servico", None)
+                                 or "https://bsky.social")
+        todos = q.get("todos_idiomas", "").lower() in ("1", "true", "sim")
+        self.historico = ColetaHistorica(cliente, self.filtro, destinos, busca, desde, ate, janela,
+                                         todos, getattr(a, "pseudonimizar", False),
+                                         verbose=getattr(a, "verbose", False))
+        self._tarefa_historico = asyncio.create_task(asyncio.to_thread(self.historico.executar))
+        log.info("coleta historica iniciada pela API: %s a %s", desde.isoformat(), ate.isoformat())
+        return 202, self.historico.progresso
+
     async def _servidor_http(self):
-        """Servidor HTTP minimo (sem dependencias): /saude, /relatos e /estatisticas."""
+        """Servidor HTTP minimo (sem dependencias): /saude, /relatos, /estatisticas e /historico."""
         async def atender(reader, writer):
             try:
                 cab = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
-                linha = cab.split(b"\r\n", 1)[0].decode("latin-1").split()
+                linhas = cab.decode("latin-1").split("\r\n")
+                linha = linhas[0].split()
+                cabecalhos = {}
+                for l in linhas[1:]:
+                    if ":" in l:
+                        k, v = l.split(":", 1)
+                        cabecalhos[k.strip().lower()] = v.strip()
                 if len(linha) < 2:
                     codigo, obj, metodo = 400, {"erro": "requisicao invalida"}, "GET"
                 else:
                     metodo = linha[0].upper()
-                    codigo, obj = await self.responder(metodo, linha[1])
+                    codigo, obj = await self.responder(metodo, linha[1], cabecalhos)
                 corpo = json.dumps(obj, ensure_ascii=False, default=_json_padrao).encode()
                 writer.write(
                     f"HTTP/1.1 {codigo} {MOTIVOS.get(codigo, '')}\r\n"
                     f"Content-Type: application/json; charset=utf-8\r\n"
                     f"Access-Control-Allow-Origin: *\r\n"
+                    f"Access-Control-Allow-Headers: Authorization\r\n"
                     f"Content-Length: {len(corpo)}\r\nConnection: close\r\n\r\n".encode()
                     + (b"" if metodo == "HEAD" else corpo))
                 await writer.drain()
@@ -340,7 +426,7 @@ class Coletor:
                 writer.close()
 
         srv = await asyncio.start_server(atender, "0.0.0.0", self.args.porta)
-        log.info("API HTTP em http://0.0.0.0:%d (/saude, /relatos, /estatisticas)", self.args.porta)
+        log.info("API HTTP em http://0.0.0.0:%d (/saude, /relatos, /estatisticas, /historico)", self.args.porta)
         async with srv:
             await self.parar.wait()
 
@@ -382,6 +468,10 @@ class Coletor:
                 except asyncio.TimeoutError:
                     pass
                 espera = min(espera * 2, 60)
+        if self.historico is not None:
+            self.historico.parar.set()
+        if self._tarefa_historico is not None:
+            await asyncio.gather(self._tarefa_historico, return_exceptions=True)
         await asyncio.gather(*tarefas)
         for d in self.destinos:
             await asyncio.to_thread(d.fechar, self.cursor)
@@ -415,6 +505,11 @@ def main():
     ap.add_argument("--sem-cursor", action="store_true", help="ignora o cursor salvo e comeca do agora")
     ap.add_argument("-v", "--verbose", action="store_true", help="mostra cada relato no log")
     args = ap.parse_args()
+    # coleta historica pela API (POST /historico); segredos so por variavel de ambiente
+    args.token_historico = os.environ.get("TOKEN_HISTORICO") or None
+    args.bsky_handle = os.environ.get("BSKY_HANDLE") or None
+    args.bsky_senha = os.environ.get("BSKY_APP_PASSWORD") or None
+    args.bsky_servico = os.environ.get("BSKY_SERVICO") or None
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     col = Coletor(args)

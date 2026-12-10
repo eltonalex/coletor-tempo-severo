@@ -71,7 +71,7 @@ class ArmazenamentoPostgres:
 
     COLUNAS = ("uri", "url", "autor", "criado_em", "coletado_em", "time_us", "texto",
                "idiomas", "fenomenos", "termos", "hashtags", "links", "n_imagens",
-               "alt_imagens", "tem_video", "eh_resposta")
+               "alt_imagens", "tem_video", "eh_resposta", "origem")
     LIMITE_FILA = 50_000
 
     def __init__(self, url, nome="bluesky"):
@@ -103,6 +103,7 @@ class ArmazenamentoPostgres:
         r["criado_em"] = _data(r.get("criado_em"))
         r["coletado_em"] = _data(r.get("coletado_em")) or datetime.now(timezone.utc)
         r["termos"] = self._Jsonb(r.get("termos") or {})
+        r["origem"] = r.get("origem") or "tempo_real"
         self.fila.append(tuple(r.get(c) for c in self.COLUNAS))
         if len(self.fila) > self.LIMITE_FILA:
             self.fila = self.fila[-self.LIMITE_FILA:]
@@ -151,7 +152,7 @@ class ConsultasPostgres:
     """
 
     CAMPOS_RELATO = ("id", "url", "criado_em", "coletado_em", "texto", "fenomenos",
-                     "termos", "hashtags", "n_imagens", "tem_video", "eh_resposta")
+                     "termos", "hashtags", "n_imagens", "tem_video", "eh_resposta", "origem")
 
     def __init__(self, url):
         import psycopg
@@ -181,17 +182,23 @@ class ConsultasPostgres:
                 if tentativa == 2:
                     raise
 
-    def relatos(self, fenomeno=None, desde=None, ate=None, antes_de_id=None, limite=50):
-        """Relatos mais recentes primeiro (por id). antes_de_id serve para paginar."""
+    def relatos(self, fenomeno=None, desde=None, ate=None, antes_de_id=None, limite=50,
+                origem=None, data_por="coletado_em"):
+        """Relatos mais recentes primeiro (por id). antes_de_id serve para paginar.
+        desde/ate filtram pela hora da coleta ou, com data_por='criado_em', pela hora do post."""
+        coluna = {"coletado_em": "coletado_em", "criado_em": "criado_em"}[data_por]
         filtros, params = [], []
         if fenomeno:
             filtros.append("fenomenos @> array[%s]::text[]")
             params.append(fenomeno)
+        if origem:
+            filtros.append("origem = %s")
+            params.append(origem)
         if desde:
-            filtros.append("coletado_em >= %s")
+            filtros.append(f"{coluna} >= %s")
             params.append(desde)
         if ate:
-            filtros.append("coletado_em < %s")
+            filtros.append(f"{coluna} < %s")
             params.append(ate)
         if antes_de_id:
             filtros.append("id < %s")
@@ -213,6 +220,7 @@ class ConsultasPostgres:
             "select (coletado_em at time zone 'America/Sao_Paulo')::date as dia, "
             "f as fenomeno, count(*) as total from relatos, unnest(fenomenos) f "
             f"where {periodo} group by 1, 2 order by 1 desc, 3 desc", (dias,))
+        por_origem = self._executar("select origem, count(*) as total from relatos group by 1")
         estado = self._executar("select id, cursor_us, atualizado_em from coletor_estado")
         total_periodo = self._executar(
             f"select count(*) as n from relatos where {periodo}", (dias,))[0]["n"]
@@ -222,6 +230,7 @@ class ConsultasPostgres:
             "ultimo_coletado_em": geral["ultimo_coletado_em"],
             "dias": dias,
             "relatos_no_periodo": total_periodo,
+            "por_origem": {r["origem"]: r["total"] for r in por_origem},
             "por_fenomeno": {r["fenomeno"]: r["total"] for r in por_fenomeno},
             "por_dia": por_dia,
             "coletor_estado": estado,

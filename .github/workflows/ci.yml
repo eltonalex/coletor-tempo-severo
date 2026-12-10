@@ -30,8 +30,9 @@ jobs:
         run: |
           python testar_postgres.py
           python testar_api.py
+          python testar_historico.py
       - name: Verifica sintaxe
-        run: python -m py_compile coletor.py armazenamento.py verificar_saude.py
+        run: python -m py_compile coletor.py armazenamento.py historico.py verificar_saude.py
 
   docker:
     runs-on: ubuntu-latest
