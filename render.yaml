@@ -15,3 +15,10 @@ services:
         value: "0"           # o disco do plano gratis e apagado a cada reinicio
       - key: PSEUDONIMIZAR
         value: "1"
+      # coleta historica (POST /historico); deixe em branco para desligar
+      - key: BSKY_HANDLE
+        sync: false
+      - key: BSKY_APP_PASSWORD
+        sync: false          # senha de APP do Bluesky, nunca a senha principal
+      - key: TOKEN_HISTORICO
+        generateValue: true  # o Render sorteia; veja o valor em Environment

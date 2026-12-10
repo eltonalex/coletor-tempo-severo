@@ -20,8 +20,12 @@ create table if not exists relatos (
     n_imagens     integer not null default 0,
     alt_imagens   text[] not null default '{}',
     tem_video     boolean not null default false,
-    eh_resposta   boolean not null default false
+    eh_resposta   boolean not null default false,
+    origem        text not null default 'tempo_real'  -- 'tempo_real' (Jetstream) ou 'historico' (busca)
 );
+
+-- Bancos criados antes da coleta historica: acrescenta a coluna origem.
+alter table relatos add column if not exists origem text not null default 'tempo_real';
 
 create index if not exists relatos_criado_em_idx on relatos (criado_em desc);
 create index if not exists relatos_coletado_em_idx on relatos (coletado_em desc);
