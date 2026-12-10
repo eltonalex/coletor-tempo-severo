@@ -29,6 +29,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import websockets
 
@@ -119,6 +120,48 @@ def montar_registro(evento: dict, achados: dict, pseudonimizar: bool) -> dict:
     }
 
 
+# ---------------------------------------------------------------- API HTTP: utilidades
+
+MOTIVOS = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed",
+           500: "Internal Server Error", 503: "Service Unavailable"}
+
+
+class ParametroInvalido(ValueError):
+    pass
+
+
+def _inteiro(q, nome, padrao, minimo, maximo):
+    if nome not in q or q[nome] == "":
+        return padrao
+    try:
+        v = int(q[nome])
+    except ValueError:
+        raise ParametroInvalido(f"{nome} deve ser um numero inteiro")
+    if v < minimo or (maximo is not None and v > maximo):
+        raise ParametroInvalido(f"{nome} deve estar entre {minimo} e {maximo if maximo else 'infinito'}")
+    return v
+
+
+def _data_param(q, nome):
+    """Aceita AAAA-MM-DD ou data/hora ISO 8601; sem fuso, assume UTC."""
+    v = q.get(nome)
+    if not v:
+        return None
+    try:
+        dt = datetime.fromisoformat(v.strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise ParametroInvalido(f"{nome} deve ser uma data ISO, ex.: 2026-12-10 ou 2026-12-10T15:00:00-03:00")
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _json_padrao(o):
+    if isinstance(o, datetime):
+        return o.isoformat()
+    if hasattr(o, "isoformat"):  # date
+        return o.isoformat()
+    return str(o)
+
+
 # ---------------------------------------------------------------- coletor
 
 class Coletor:
@@ -129,6 +172,10 @@ class Coletor:
         if args.database_url:
             from armazenamento import ArmazenamentoPostgres
             self.destinos.append(ArmazenamentoPostgres(args.database_url))
+        self.consultas = None
+        if args.database_url and args.porta:
+            from armazenamento import ConsultasPostgres
+            self.consultas = ConsultasPostgres(args.database_url)
         if args.jsonl:
             from armazenamento import ArmazenamentoJsonl
             self.destinos.append(ArmazenamentoJsonl(args.saida))
@@ -219,19 +266,73 @@ class Coletor:
                          self.n_eventos, self.n_pt, self.n_relatos,
                          json.dumps(self.por_fenomeno, ensure_ascii=False))
 
-    async def _servidor_saude(self):
-        """HTTP minimo: GET /saude (ou /) devolve JSON; 503 se nao chegam eventos ha 2 min."""
+    # ------------------------------------------------------------ API HTTP
+
+    async def responder(self, metodo: str, alvo: str):
+        """Devolve (codigo HTTP, objeto JSON) para uma requisicao."""
+        partes = urlsplit(alvo)
+        caminho = partes.path.rstrip("/") or "/"
+        q = {k: v[-1] for k, v in parse_qs(partes.query).items()}
+        rotas = {"/": self._rota_saude, "/saude": self._rota_saude,
+                 "/relatos": self._rota_relatos, "/estatisticas": self._rota_estatisticas}
+        rota = rotas.get(caminho)
+        if rota is None:
+            return 404, {"erro": "caminho nao encontrado", "rotas": sorted(set(rotas) - {"/"})}
+        if metodo not in ("GET", "HEAD"):
+            return 405, {"erro": "use GET"}
+        try:
+            return await rota(q)
+        except ParametroInvalido as e:
+            return 400, {"erro": str(e)}
+        except Exception as e:
+            log.warning("erro na API (%s %s): %s: %s", metodo, alvo, type(e).__name__, e)
+            return 500, {"erro": "erro interno ao consultar o banco"}
+
+    async def _rota_saude(self, q):
+        est = self.estado()
+        # nos primeiros 2 minutos o coletor ainda esta conectando: responde 200
+        ok = est["status"] == "ok" or est["ligado_ha_segundos"] < 120
+        return (200 if ok else 503), est
+
+    async def _rota_relatos(self, q):
+        if self.consultas is None:
+            return 503, {"erro": "sem banco configurado (DATABASE_URL)"}
+        fen = q.get("fenomeno")
+        if fen and fen not in self.filtro.padroes:
+            raise ParametroInvalido(f"fenomeno desconhecido; use um de: {', '.join(self.filtro.padroes)}")
+        limite = _inteiro(q, "limite", 50, 1, 500)
+        antes = _inteiro(q, "antes_de_id", None, 1, None)
+        desde, ate = _data_param(q, "desde"), _data_param(q, "ate")
+        linhas = await asyncio.to_thread(self.consultas.relatos, fen, desde, ate, antes, limite)
+        resp = {"quantidade": len(linhas), "relatos": linhas}
+        if len(linhas) == limite:
+            resp["proxima_pagina_antes_de_id"] = linhas[-1]["id"]
+        return 200, resp
+
+    async def _rota_estatisticas(self, q):
+        if self.consultas is None:
+            return 503, {"erro": "sem banco configurado (DATABASE_URL)"}
+        dias = _inteiro(q, "dias", 7, 1, 365)
+        return 200, await asyncio.to_thread(self.consultas.estatisticas, dias)
+
+    async def _servidor_http(self):
+        """Servidor HTTP minimo (sem dependencias): /saude, /relatos e /estatisticas."""
         async def atender(reader, writer):
             try:
-                await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
-                est = self.estado()
-                # nos primeiros 2 minutos o coletor ainda esta conectando: responde 200
-                ok = est["status"] == "ok" or est["ligado_ha_segundos"] < 120
-                corpo = json.dumps(est, ensure_ascii=False).encode()
+                cab = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
+                linha = cab.split(b"\r\n", 1)[0].decode("latin-1").split()
+                if len(linha) < 2:
+                    codigo, obj, metodo = 400, {"erro": "requisicao invalida"}, "GET"
+                else:
+                    metodo = linha[0].upper()
+                    codigo, obj = await self.responder(metodo, linha[1])
+                corpo = json.dumps(obj, ensure_ascii=False, default=_json_padrao).encode()
                 writer.write(
-                    f"HTTP/1.1 {'200 OK' if ok else '503 Service Unavailable'}\r\n"
+                    f"HTTP/1.1 {codigo} {MOTIVOS.get(codigo, '')}\r\n"
                     f"Content-Type: application/json; charset=utf-8\r\n"
-                    f"Content-Length: {len(corpo)}\r\nConnection: close\r\n\r\n".encode() + corpo)
+                    f"Access-Control-Allow-Origin: *\r\n"
+                    f"Content-Length: {len(corpo)}\r\nConnection: close\r\n\r\n".encode()
+                    + (b"" if metodo == "HEAD" else corpo))
                 await writer.drain()
             except Exception:
                 pass
@@ -239,7 +340,7 @@ class Coletor:
                 writer.close()
 
         srv = await asyncio.start_server(atender, "0.0.0.0", self.args.porta)
-        log.info("endpoint de saude em http://0.0.0.0:%d/saude", self.args.porta)
+        log.info("API HTTP em http://0.0.0.0:%d (/saude, /relatos, /estatisticas)", self.args.porta)
         async with srv:
             await self.parar.wait()
 
@@ -262,7 +363,7 @@ class Coletor:
     async def rodar(self):
         tarefas = [asyncio.create_task(self._ciclo_gravacao())]
         if self.args.porta:
-            tarefas.append(asyncio.create_task(self._servidor_saude()))
+            tarefas.append(asyncio.create_task(self._servidor_http()))
         i, espera = 0, 1
         while not self.parar.is_set():
             antes = self.n_eventos
@@ -284,6 +385,8 @@ class Coletor:
         await asyncio.gather(*tarefas)
         for d in self.destinos:
             await asyncio.to_thread(d.fechar, self.cursor)
+        if self.consultas is not None:
+            self.consultas.fechar()
 
 
 def _env_bool(nome, padrao):

@@ -27,7 +27,9 @@ jobs:
       - name: Testes com Postgres
         env:
           DATABASE_URL: postgresql://postgres:teste@localhost:5432/postgres
-        run: python testar_postgres.py
+        run: |
+          python testar_postgres.py
+          python testar_api.py
       - name: Verifica sintaxe
         run: python -m py_compile coletor.py armazenamento.py verificar_saude.py
 
