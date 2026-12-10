@@ -31,7 +31,7 @@ O coletor é configurado por variáveis de ambiente (ou pelas opções equivalen
 | `DATABASE_URL` | `--database-url` | vazio | Postgres de destino. Vazio = não usa banco |
 | `SALVAR_JSONL` | `--sem-jsonl` | `1` | `0` desliga os arquivos JSONL |
 | `PSEUDONIMIZAR` | `--pseudonimizar` | `0` | `1` grava um hash no lugar do identificador do autor (LGPD) |
-| `PORT` | `--porta` | `0` | Porta do endpoint HTTP `/saude`. `0` = desligado |
+| `PORT` | `--porta` | `0` | Porta da API HTTP (`/saude`, `/relatos`, `/estatisticas`). `0` = desligado |
 | `PASTA_DADOS` | `--saida` | `dados` | Pasta dos arquivos JSONL |
 
 Outras opções: `--duracao N` (para após N segundos), `--todos-idiomas`, `--sem-cursor` (começa do momento atual), `-v` (mostra cada relato).
@@ -85,6 +85,32 @@ docker compose down               # para o coletor
 
 O plano gratuito **dorme após 15 minutos sem acessos HTTP**. Enquanto dorme, a coleta para. Quando alguém abre `/saude`, o serviço acorda e retoma do cursor salvo no banco. O Jetstream guarda cerca de 24 h, então pausas menores que isso não perdem posts.
 
+## API HTTP
+
+Com `PORT` definida, o coletor responde em JSON (só `GET`; outros caminhos dão 404):
+
+| Rota | O que devolve |
+| --- | --- |
+| `GET /saude` (ou `/`) | Estado da coleta desde que o serviço ligou: `status`, contadores e relatos por fenômeno. 200 se ok, 503 se não chegam eventos há 2 min |
+| `GET /relatos` | Últimos relatos gravados no banco, do mais novo para o mais antigo |
+| `GET /estatisticas` | Total no banco, relatos por fenômeno e por dia no período, e o cursor do coletor |
+
+Parâmetros de `/relatos`:
+
+- `fenomeno`: um dos nomes de `termos.json` (ex.: `granizo`)
+- `limite`: 1 a 500 (padrão 50)
+- `desde` e `ate`: data ou data/hora ISO da coleta (ex.: `2026-12-10` ou `2026-12-10T15:00:00-03:00`; sem fuso, vale UTC)
+- `antes_de_id`: para paginar; use o `proxima_pagina_antes_de_id` da resposta anterior
+
+Parâmetro de `/estatisticas`: `dias`, de 1 a 365 (padrão 7). Os dias são contados pela hora da coleta, no horário de Brasília.
+
+`/relatos` e `/estatisticas` precisam de `DATABASE_URL`; sem banco, respondem 503. As respostas não trazem o campo `autor`.
+
+```bash
+curl "https://<seu-servico>.onrender.com/relatos?fenomeno=granizo&limite=10"
+curl "https://<seu-servico>.onrender.com/estatisticas?dias=30"
+```
+
 ## Rodar sem Docker
 
 Requer Python 3.9 ou mais novo.
@@ -95,6 +121,7 @@ source .venv/bin/activate         # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
 python testar_filtro.py           # deve terminar com "0 falha(s)"
+# com um Postgres de TESTE (apaga as tabelas): DATABASE_URL=... python testar_postgres.py && python testar_api.py
 python coletor.py -v --duracao 600
 ```
 

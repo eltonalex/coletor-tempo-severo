@@ -142,3 +142,91 @@ class ArmazenamentoPostgres:
         self.descarregar(cursor)
         if self.conn is not None:
             self.conn.close()
+
+
+class ConsultasPostgres:
+    """
+    Leituras para a API HTTP (/relatos e /estatisticas). Usa uma conexao
+    propria, separada da que grava, para uma nao atrapalhar a outra.
+    """
+
+    CAMPOS_RELATO = ("id", "url", "criado_em", "coletado_em", "texto", "fenomenos",
+                     "termos", "hashtags", "n_imagens", "tem_video", "eh_resposta")
+
+    def __init__(self, url):
+        import psycopg
+        from psycopg.rows import dict_row
+        self._psycopg, self._dict_row = psycopg, dict_row
+        self.url = url
+        self.conn = None
+
+    def _executar(self, sql, params=()):
+        for tentativa in (1, 2):  # reconecta uma vez se a conexao tiver caido
+            try:
+                if self.conn is None or self.conn.closed:
+                    self.conn = self._psycopg.connect(
+                        self.url, autocommit=True, prepare_threshold=None,
+                        connect_timeout=15, row_factory=self._dict_row)
+                with self.conn.cursor() as cur:
+                    cur.execute("set statement_timeout = '15s'")
+                    cur.execute(sql, params)
+                    return cur.fetchall()
+            except self._psycopg.OperationalError:
+                try:
+                    if self.conn is not None:
+                        self.conn.close()
+                except Exception:
+                    pass
+                self.conn = None
+                if tentativa == 2:
+                    raise
+
+    def relatos(self, fenomeno=None, desde=None, ate=None, antes_de_id=None, limite=50):
+        """Relatos mais recentes primeiro (por id). antes_de_id serve para paginar."""
+        filtros, params = [], []
+        if fenomeno:
+            filtros.append("fenomenos @> array[%s]::text[]")
+            params.append(fenomeno)
+        if desde:
+            filtros.append("coletado_em >= %s")
+            params.append(desde)
+        if ate:
+            filtros.append("coletado_em < %s")
+            params.append(ate)
+        if antes_de_id:
+            filtros.append("id < %s")
+            params.append(antes_de_id)
+        where = ("where " + " and ".join(filtros)) if filtros else ""
+        sql = (f"select {', '.join(self.CAMPOS_RELATO)} from relatos {where} "
+               "order by id desc limit %s")
+        return self._executar(sql, (*params, limite))
+
+    def estatisticas(self, dias=7):
+        geral = self._executar(
+            "select count(*) as total, min(coletado_em) as primeiro_coletado_em, "
+            "max(coletado_em) as ultimo_coletado_em from relatos")[0]
+        periodo = "coletado_em >= now() - make_interval(days => %s)"
+        por_fenomeno = self._executar(
+            f"select f as fenomeno, count(*) as total from relatos, unnest(fenomenos) f "
+            f"where {periodo} group by 1 order by 2 desc", (dias,))
+        por_dia = self._executar(
+            "select (coletado_em at time zone 'America/Sao_Paulo')::date as dia, "
+            "f as fenomeno, count(*) as total from relatos, unnest(fenomenos) f "
+            f"where {periodo} group by 1, 2 order by 1 desc, 3 desc", (dias,))
+        estado = self._executar("select id, cursor_us, atualizado_em from coletor_estado")
+        total_periodo = self._executar(
+            f"select count(*) as n from relatos where {periodo}", (dias,))[0]["n"]
+        return {
+            "total_relatos": geral["total"],
+            "primeiro_coletado_em": geral["primeiro_coletado_em"],
+            "ultimo_coletado_em": geral["ultimo_coletado_em"],
+            "dias": dias,
+            "relatos_no_periodo": total_periodo,
+            "por_fenomeno": {r["fenomeno"]: r["total"] for r in por_fenomeno},
+            "por_dia": por_dia,
+            "coletor_estado": estado,
+        }
+
+    def fechar(self):
+        if self.conn is not None:
+            self.conn.close()
