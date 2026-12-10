@@ -22,6 +22,7 @@ with psycopg.connect(url, autocommit=True) as c:
         c.execute("insert into relatos (uri, url, autor, criado_em, coletado_em, texto, fenomenos) "
                   "values (%s, %s, 'x', now(), now() - make_interval(days => %s), %s, %s)",
                   (f"at://x/{i}", f"https://bsky.app/x/{i}", 0 if i < 5 else 30, f"post {i}", [fen]))
+    c.execute("update relatos set origem = 'historico', criado_em = now() - interval '40 days' where id = 2")
     c.execute("insert into coletor_estado values ('bluesky', 123, now())")
 
 erros = 0
@@ -64,6 +65,14 @@ async def principal():
     checa(f"filtro desde ({j.get('quantidade')})", j["quantidade"] == 4)
     c, j = await R("GET", f"/relatos?ate={ontem}")
     checa(f"filtro ate ({j.get('quantidade')})", j["quantidade"] == 1)
+    c, j = await R("GET", "/relatos?origem=historico")
+    checa("filtro por origem", c == 200 and [x["id"] for x in j["relatos"]] == [2] and j["relatos"][0]["origem"] == "historico")
+    c, j = await R("GET", f"/relatos?ate={ontem}&data_por=criado_em")
+    checa(f"data_por=criado_em ({j.get('quantidade')})", c == 200 and [x["id"] for x in j["relatos"]] == [2])
+    c, _ = await R("GET", "/relatos?origem=outra")
+    checa("origem invalida -> 400", c == 400)
+    c, _ = await R("GET", "/relatos?data_por=hoje")
+    checa("data_por invalido -> 400", c == 400)
     c, _ = await R("GET", "/relatos?fenomeno=nuvem")
     checa("fenomeno desconhecido -> 400", c == 400)
     c, _ = await R("GET", "/relatos?limite=9999")
@@ -76,6 +85,7 @@ async def principal():
     checa(f"por_fenomeno 7 dias {j['por_fenomeno']}",
           j["por_fenomeno"] == {"granizo": 2, "tornado": 1, "vendaval": 1})
     checa("relatos_no_periodo", j["relatos_no_periodo"] == 4)
+    checa(f"por_origem {j['por_origem']}", j["por_origem"] == {"tempo_real": 4, "historico": 1})
     checa("coletor_estado", j["coletor_estado"][0]["cursor_us"] == 123)
     c, j = await R("GET", "/estatisticas?dias=60")
     checa("dias=60 inclui o antigo", j["por_fenomeno"]["granizo"] == 3)
